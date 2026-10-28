@@ -1,0 +1,7 @@
+/authping
+/tests/test_protocol
+/wireshark/*.so
+*.key
+*.pub
+/trust.txt
+metadata-proxy
