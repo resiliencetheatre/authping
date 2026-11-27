@@ -5,3 +5,11 @@
 *.pub
 /trust.txt
 metadata-proxy
+/freebsd/authping
+/freebsd/tests/test_protocol
+/freebsd/tests/test_icmp
+/tests/test_p256
+/freebsd/tests/test_p256
+/authping-private.pem
+/freebsd/private.pem
+AGENTS.md

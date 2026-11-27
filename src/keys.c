@@ -83,19 +83,41 @@ int trust_load(const char *path,struct trust *t) {
         char *p=line;
         while(*p==' '||*p=='\t'||*p=='\r'||*p=='\n')p++;
         if(!*p||*p=='#')continue;
-        char hex[66],label[65],extra[2];
-        if(sscanf(p,"%65s %64s %1s",hex,label,extra)!=2||strlen(hex)!=64||!label_valid((unsigned char *)label,strlen(label))||t->count==TRUST_CAP) {
+        char first[132],hex[132],label[65],extra[2];
+        int fields=sscanf(p,"%131s %131s %64s %1s",first,hex,label,extra);
+        int p256=fields==3&&!strcmp(first,"ecdsa-p256");
+        const char *name=p256?label:hex;
+        if((!p256&&fields!=2)||!label_valid((const unsigned char *)name,strlen(name))||
+           t->count==TRUST_CAP) {
             bad=1;
             break;
         }
         struct identity *e=&t->entries[t->count];
-        if(unhex(hex,e->pk)) {
-            bad=1;
-            break;
+        e->algorithm=p256?MDPX_P256:MDPX_ED25519;
+        size_t key_length=p256?65:32;
+        if(p256) {
+            if(strlen(hex)!=130||sodium_hex2bin(e->pk,key_length,hex,130,NULL,NULL,NULL)) {
+                bad=1;
+                break;
+            }
+            EVP_PKEY *key=p256_public(e->pk);
+            if(!key) {
+                bad=1;
+                break;
+            }
+            EVP_PKEY_free(key);
+            p256_key_id(e->id,e->pk);
+        } else {
+            if(strlen(first)!=64||unhex(first,e->pk)) {
+                bad=1;
+                break;
+            }
+            key_id(e->id,e->pk);
         }
-        key_id(e->id,e->pk);
-        strcpy(e->label,label);
-        for(size_t i=0;i<t->count;i++)if(!memcmp(e->id,t->entries[i].id,8)&&memcmp(e->pk,t->entries[i].pk,32))bad=1;
+        strcpy(e->label,name);
+        for(size_t i=0;i<t->count;i++)
+            if(e->algorithm==t->entries[i].algorithm&&!sodium_memcmp(e->id,t->entries[i].id,8)&&
+               sodium_memcmp(e->pk,t->entries[i].pk,key_length))bad=1;
         if(bad)break;
         t->count++;
     }

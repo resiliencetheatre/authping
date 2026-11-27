@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
- * Stateless MDPX v1 dissection and Pure Ed25519 verification.
+ * Stateless MDPX v1 and v2 dissection and signature verification.
  * The standalone proxy's protocol and trust parsers are compiled into this plugin.
  */
 #include <epan/packet.h>
@@ -17,7 +17,7 @@ WS_DLL_PUBLIC_DEF const int plugin_want_minor = WIRESHARK_VERSION_MINOR;
 
 static int proto_mdpx = -1;
 static int ett_mdpx = -1;
-static int hf_magic = -1, hf_version = -1, hf_flags = -1;
+static int hf_magic = -1, hf_version = -1, hf_flags = -1, hf_algorithm = -1;
 static int hf_header_length = -1, hf_label_length = -1, hf_payload_length = -1;
 static int hf_key_id = -1, hf_timestamp = -1, hf_session = -1, hf_sequence = -1;
 static int hf_label = -1, hf_signature = -1, hf_payload = -1;
@@ -43,11 +43,12 @@ static enum { TRUST_NONE, TRUST_READY, TRUST_ERROR } trust_state;
 enum observation {
     OBS_VALID = 0, OBS_INVALID_SIGNATURE = 1, OBS_UNKNOWN_KEY = 2,
     OBS_UNAUTHORIZED = 3, OBS_MALFORMED = 4, OBS_INCOMPLETE = 5,
-    OBS_NO_TRUST = 6, OBS_TRUST_ERROR = 7, OBS_CRYPTO_ERROR = 8
+    OBS_NO_TRUST = 6, OBS_TRUST_ERROR = 7, OBS_CRYPTO_ERROR = 8,
+    OBS_UNSUPPORTED = 9
 };
 static const value_string statuses[] = {
     { OBS_VALID, "Valid signature; authorized label" },
-    { OBS_INVALID_SIGNATURE, "Invalid Ed25519 signature" },
+    { OBS_INVALID_SIGNATURE, "Invalid signature" },
     { OBS_UNKNOWN_KEY, "Unknown key; signature not checked" },
     { OBS_UNAUTHORIZED, "Valid signature; unauthorized label" },
     { OBS_MALFORMED, "Malformed MDPX packet; signature not checked" },
@@ -55,6 +56,7 @@ static const value_string statuses[] = {
     { OBS_NO_TRUST, "No trust file configured; signature not checked" },
     { OBS_TRUST_ERROR, "Trust configuration error; signature not checked" },
     { OBS_CRYPTO_ERROR, "Cryptographic initialization failed; signature not checked" },
+    { OBS_UNSUPPORTED, "Unsupported MDPX version or algorithm" },
     { 0, NULL }
 };
 
@@ -94,7 +96,7 @@ static void outcome(proto_tree *tree, proto_item *root, tvbuff_t *tvb,
     case OBS_INVALID_SIGNATURE: expert = &ei_signature; break;
     case OBS_UNAUTHORIZED: expert = &ei_authorization; break;
     case OBS_TRUST_ERROR: case OBS_CRYPTO_ERROR: expert = &ei_configuration; break;
-    case OBS_NO_TRUST: case OBS_UNKNOWN_KEY: expert = &ei_unverified; break;
+    case OBS_UNSUPPORTED: case OBS_NO_TRUST: case OBS_UNKNOWN_KEY: expert = &ei_unverified; break;
     case OBS_VALID: break;
     }
     if (expert) expert_add_info(pinfo, item, expert);
@@ -122,10 +124,22 @@ static void fixed_fields(proto_tree *tree, tvbuff_t *tvb, unsigned captured)
                                 (int)fields[i].offset, (int)fields[i].size,
                                 fields[i].encoding);
     }
-    if (captured >= 9) {
+    unsigned version = captured >= 5 ? tvb_get_uint8(tvb, 4) : 0;
+    if (version == 1) {
+        proto_item *item = proto_tree_add_uint(tree, hf_algorithm, tvb, 0, 0, MDPX_ED25519);
+        proto_item_set_generated(item);
+    } else if (version == 2 && captured >= 52) {
+        unsigned algorithm = tvb_get_uint8(tvb, 51);
+        if (algorithm == 0)
+            proto_tree_add_uint_format_value(tree, hf_algorithm, tvb, 51, 1, 0, "Unsupported (0)");
+        else
+            proto_tree_add_item(tree, hf_algorithm, tvb, 51, 1, ENC_BIG_ENDIAN);
+    }
+    if (captured >= 9 && (version == 1 || version == 2)) {
+        unsigned offset = version == 2 ? 53 : 51;
         unsigned length = tvb_get_uint8(tvb, 8);
-        if (length >= 1 && length <= 63 && captured >= 51 + length)
-            proto_tree_add_item(tree, hf_label, tvb, 51, (int)length, ENC_ASCII);
+        if (length >= 1 && length <= 63 && captured >= offset + length)
+            proto_tree_add_item(tree, hf_label, tvb, (int)offset, (int)length, ENC_ASCII);
     }
 }
 
@@ -147,16 +161,17 @@ static int dissect_mdpx(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
     }
     struct packet packet;
     /* tvb_get_ptr is called only after the bounded length check. */
-    if (captured != reported || captured < 116 || captured > CAP ||
-        decode(tvb_get_ptr(tvb, 0, (int)captured), captured, &packet)) {
+    int parsed = captured != reported || captured < 5 || captured > CAP
+        ? MDPX_MALFORMED : decode(tvb_get_ptr(tvb, 0, (int)captured), captured, &packet);
+    if (parsed) {
         generated_bool(mdpx, hf_structure, tvb, false);
-        outcome(mdpx, root, tvb, pinfo, OBS_MALFORMED);
+        outcome(mdpx, root, tvb, pinfo, parsed == MDPX_UNSUPPORTED ? OBS_UNSUPPORTED : OBS_MALFORMED);
         return (int)captured;
     }
     generated_bool(mdpx, hf_structure, tvb, true);
-    proto_tree_add_item(mdpx, hf_signature, tvb, 51 + (int)packet.label_length,
+    proto_tree_add_item(mdpx, hf_signature, tvb, (int)(packet.signature - packet.raw),
                         64, ENC_NA);
-    proto_tree_add_item(mdpx, hf_payload, tvb, 115 + (int)packet.label_length,
+    proto_tree_add_item(mdpx, hf_payload, tvb, (int)(packet.payload - packet.raw),
                         (int)packet.payload_length, ENC_NA);
     col_add_fstr(pinfo->cinfo, COL_INFO, "%s seq=%" G_GUINT64_FORMAT " len=%zu: ",
                  packet.label, (guint64)packet.sequence, packet.payload_length);
@@ -172,7 +187,8 @@ static int dissect_mdpx(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
     const struct identity *key = NULL;
     bool authorized = false;
     for (size_t i = 0; i < trusted.count; i++) {
-        if (!memcmp(packet.id, trusted.entries[i].id, 8)) {
+        if (packet.algorithm == trusted.entries[i].algorithm &&
+            !sodium_memcmp(packet.id, trusted.entries[i].id, 8)) {
             key = &trusted.entries[i];
             if (!strcmp(packet.label, key->label)) authorized = true;
         }
@@ -184,7 +200,9 @@ static int dissect_mdpx(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
     }
     generated_bool(mdpx, hf_authorized, tvb, authorized);
     /* Check signatures even for a known key with an unauthorized label. */
-    bool valid = verify(&scratch, &packet, key->pk) == 0;
+    bool valid = (packet.algorithm == MDPX_P256
+        ? p256_verify(&scratch, &packet, key->pk)
+        : verify(&scratch, &packet, key->pk)) == 0;
     generated_bool(mdpx, hf_valid, tvb, valid);
     outcome(mdpx, root, tvb, pinfo, !valid ? OBS_INVALID_SIGNATURE :
             authorized ? OBS_VALID : OBS_UNAUTHORIZED);
@@ -220,9 +238,15 @@ static void register_mdpx(void)
 {
 #define FIELD(id, title, name, type, base, desc) \
     { &id, { title, "mdpx." name, type, base, NULL, 0, desc, HFILL } }
+    static const value_string algorithms[] = {
+        { MDPX_ED25519, "Ed25519" }, { MDPX_P256, "ECDSA P-256/SHA-256" },
+        { 0, NULL }
+    };
     static hf_register_info fields[] = {
         FIELD(hf_magic, "Magic", "magic", FT_STRING, BASE_NONE, NULL),
         FIELD(hf_version, "Version", "version", FT_UINT8, BASE_DEC, NULL),
+        { &hf_algorithm, { "Signature algorithm", "mdpx.algorithm", FT_UINT8,
+                            BASE_DEC, VALS(algorithms), 0, NULL, HFILL } },
         FIELD(hf_flags, "Flags", "flags", FT_UINT8, BASE_HEX, NULL),
         FIELD(hf_header_length, "Header length", "header_length", FT_UINT16, BASE_DEC, NULL),
         FIELD(hf_label_length, "Label length", "label_length", FT_UINT8, BASE_DEC, NULL),
@@ -232,13 +256,13 @@ static void register_mdpx(void)
         FIELD(hf_session, "Session ID", "session_id", FT_BYTES, BASE_NONE, NULL),
         FIELD(hf_sequence, "Sequence", "sequence", FT_UINT64, BASE_DEC, NULL),
         FIELD(hf_label, "Label", "label", FT_STRING, BASE_NONE, "Unverified until signature and authorization checks succeed"),
-        FIELD(hf_signature, "Ed25519 signature", "signature", FT_BYTES, BASE_NONE, NULL),
+        FIELD(hf_signature, "Signature", "signature", FT_BYTES, BASE_NONE, NULL),
         FIELD(hf_payload, "Original payload", "payload", FT_BYTES, BASE_NONE, NULL),
         FIELD(hf_complete, "Complete capture", "capture_complete", FT_BOOLEAN, BASE_NONE, NULL),
         FIELD(hf_structure, "Structure valid", "structure_valid", FT_BOOLEAN, BASE_NONE, NULL),
         FIELD(hf_known, "Trusted key found", "known_key", FT_BOOLEAN, BASE_NONE, NULL),
         FIELD(hf_authorized, "Label authorized for key", "authorized", FT_BOOLEAN, BASE_NONE, "Authorization mapping; check signature_valid separately"),
-        FIELD(hf_valid, "Ed25519 signature valid", "signature_valid", FT_BOOLEAN, BASE_NONE, "Absent when verification was not performed; no freshness or replay claim"),
+        FIELD(hf_valid, "Signature valid", "signature_valid", FT_BOOLEAN, BASE_NONE, "Absent when verification was not performed; no freshness or replay claim"),
         { &hf_status, { "Verification result", "mdpx.status", FT_UINT8, BASE_DEC,
                         VALS(statuses), 0, NULL, HFILL } }
     };
@@ -246,15 +270,15 @@ static void register_mdpx(void)
     static int *subtrees[] = { &ett_mdpx };
     static ei_register_info experts[] = {
         { &ei_malformed, { "mdpx.malformed", PI_MALFORMED, PI_ERROR,
-            "Malformed MDPX v1 structure; signature not checked", EXPFILL } },
+            "Malformed MDPX structure; signature not checked", EXPFILL } },
         { &ei_incomplete, { "mdpx.incomplete", PI_UNDECODED, PI_WARN,
-            "Capture does not contain the complete UDP payload; signature not checked", EXPFILL } },
+            "Capture does not contain the complete MDPX payload; signature not checked", EXPFILL } },
         { &ei_unverified, { "mdpx.unverified", PI_SECURITY, PI_NOTE,
             "No configured trusted key available; signature not checked", EXPFILL } },
         { &ei_configuration, { "mdpx.configuration_error", PI_SECURITY, PI_ERROR,
             "Cannot verify: check trust-file path/contents or crypto initialization", EXPFILL } },
         { &ei_signature, { "mdpx.invalid_signature", PI_SECURITY, PI_ERROR,
-            "Ed25519 verification failed for the configured trusted key", EXPFILL } },
+            "Signature verification failed for the configured trusted key", EXPFILL } },
         { &ei_authorization, { "mdpx.unauthorized_label", PI_SECURITY, PI_WARN,
             "Signature valid but this key is not authorized for the label", EXPFILL } }
     };
@@ -268,7 +292,7 @@ static void register_mdpx(void)
     prefs_register_uint_preference(prefs, "udp_port", "UDP port (0 disables binding)",
         "MDPX UDP port, 1..65535; Decode As remains available with 0", 10, &udp_port);
     prefs_register_filename_preference(prefs, "trust_file", "Public-key trust file",
-        "PUBLIC_KEY_HEX LABEL entries; loaded on preference application or capture open. No private keys.",
+        "Legacy PUBLIC_KEY_HEX LABEL or ecdsa-p256 PUBLIC_KEY_HEX LABEL entries; loaded on preference application or capture open. No private keys.",
         &trust_path, false);
     register_init_routine(load_trust);
 }

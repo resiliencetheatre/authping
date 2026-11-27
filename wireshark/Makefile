@@ -3,9 +3,9 @@ PKG_CONFIG ?= pkg-config
 CFLAGS ?= -O2 -g
 WS_CFLAGS ?= $(shell $(PKG_CONFIG) --cflags wireshark)
 WS_LIBS ?= $(shell $(PKG_CONFIG) --libs wireshark)
-SODIUM_CFLAGS ?= $(shell $(PKG_CONFIG) --cflags libsodium)
-SODIUM_LIBS ?= $(shell $(PKG_CONFIG) --libs libsodium)
-SOURCES = packet-mdpx.c ../src/protocol.c ../src/keys.c
+SODIUM_CFLAGS ?= $(shell $(PKG_CONFIG) --cflags libsodium libcrypto)
+SODIUM_LIBS ?= $(shell $(PKG_CONFIG) --libs libsodium libcrypto)
+SOURCES = packet-mdpx.c ../src/protocol.c ../src/keys.c ../src/p256.c
 .PHONY: all check-deps clean
 all: mdpx.so
 check-deps:
